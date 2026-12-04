@@ -1,0 +1,366 @@
+
+name: SM CAPITAL - SEC Fundamentals Collector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smcapital-sec-collector
+  cancel-in-progress: false
+
+jobs:
+  sec-collector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Coletar fundamentos SEC
+        env:
+          SEC_CONTACT: ${{ secrets.SM_SEC_CONTACT }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import time
+          import math
+          import hashlib
+          import urllib.request
+          import urllib.error
+          from datetime import datetime, timezone, date
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+
+          contato = os.environ.get("SEC_CONTACT", "").strip()
+
+          if "@" not in contato:
+              raise SystemExit("CONTATO SEC INVALIDO")
+
+          empresas = {
+              "AAPL": 320193,
+              "MSFT": 789019,
+              "NVDA": 1045810,
+              "GOOGL": 1652044,
+              "AMZN": 1018724,
+              "META": 1326801,
+              "TSLA": 1318605,
+              "AVGO": 1730168,
+              "JPM": 19617,
+              "BAC": 70858,
+              "GS": 886982,
+              "XOM": 34088,
+              "CVX": 93410,
+              "WMT": 104169,
+              "COST": 909832,
+              "LLY": 59478,
+              "JNJ": 200406,
+              "AMD": 2488,
+              "CAT": 18230,
+              "PVH": 78239
+          }
+
+          conceitos = {
+              "RECEITA": (
+                  "USD", [
+                      "RevenueFromContractWithCustomerExcludingAssessedTax",
+                      "Revenues",
+                      "SalesRevenueNet"
+                  ]
+              ),
+              "LUCRO_LIQUIDO": (
+                  "USD", ["NetIncomeLoss"]
+              ),
+              "LUCRO_OPERACIONAL": (
+                  "USD", ["OperatingIncomeLoss"]
+              ),
+              "LUCRO_BRUTO": (
+                  "USD", ["GrossProfit"]
+              ),
+              "EPS_DILUIDO": (
+                  "USD/shares", ["EarningsPerShareDiluted"]
+              ),
+              "FLUXO_CAIXA_OPERACIONAL": (
+                  "USD", ["NetCashProvidedByUsedInOperatingActivities"]
+              ),
+              "CAPEX": (
+                  "USD", ["PaymentsToAcquirePropertyPlantAndEquipment"]
+              )
+          }
+
+          registros = []
+          falhas = []
+          bloqueado = False
+
+          def horario():
+              return datetime.now(
+                  ZoneInfo("America/Sao_Paulo")
+              ).isoformat()
+
+          def buscar(url):
+              for tentativa in range(3):
+                  time.sleep(1)
+
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent": "SM Capital Research " + contato,
+                          "Accept": "application/json"
+                      }
+                  )
+
+                  try:
+                      with urllib.request.urlopen(
+                          req, timeout=40
+                      ) as resposta:
+                          bruto = resposta.read()
+
+                      return (
+                          json.loads(bruto),
+                          hashlib.sha256(bruto).hexdigest()
+                      )
+
+                  except urllib.error.HTTPError as erro:
+                      if erro.code in (403, 429):
+                          raise
+
+                      if erro.code not in (
+                          408, 500, 502, 503, 504
+                      ) or tentativa == 2:
+                          raise
+
+                  except urllib.error.URLError:
+                      if tentativa == 2:
+                          raise
+
+                  time.sleep(2 ** tentativa)
+
+          def extrair(dados, cik):
+              fatos = dados.get("facts", {}).get("us-gaap", {})
+              metricas = []
+
+              for nome, (unidade, tags) in conceitos.items():
+                  candidatos = []
+
+                  for prioridade, tag in enumerate(tags):
+                      conceito = fatos.get(tag, {})
+
+                      for r in conceito.get("units", {}).get(unidade, []):
+                          if r.get("form") not in ("10-Q", "10-K"):
+                              continue
+
+                          try:
+                              inicio = date.fromisoformat(r["start"])
+                              fim = date.fromisoformat(r["end"])
+                              filing = date.fromisoformat(r["filed"])
+                              valor = r["val"]
+                              dias = (fim - inicio).days + 1
+
+                              if not 75 <= dias <= 105:
+                                  continue
+
+                              if not inicio <= fim <= filing <= date.today():
+                                  continue
+
+                              if not isinstance(valor, (int, float)):
+                                  continue
+
+                              if not math.isfinite(valor):
+                                  continue
+
+                              accession = r["accn"]
+
+                              if not accession.replace("-", "").isdigit():
+                                  continue
+
+                              candidatos.append({
+                                  "metrica": nome,
+                                  "conceitoXBRL": tag,
+                                  "prioridade": prioridade,
+                                  "valor": valor,
+                                  "unidade": unidade,
+                                  "inicioPeriodo": str(inicio),
+                                  "fimPeriodo": str(fim),
+                                  "diasPeriodo": dias,
+                                  "formulario": r["form"],
+                                  "dataFiling": str(filing),
+                                  "accession": accession,
+                                  "frame": r.get("frame"),
+                                  "fonteFiling":
+                                      "https://www.sec.gov/Archives/edgar/data/"
+                                      + str(cik) + "/"
+                                      + accession.replace("-", "") + "/",
+                                  "status": "PENDENTE AUDITORIA"
+                              })
+
+                          except (KeyError, ValueError, TypeError):
+                              continue
+
+                  if not candidatos:
+                      continue
+
+                  candidatos.sort(
+                      key=lambda x: (
+                          x["fimPeriodo"],
+                          x["dataFiling"],
+                          -x["prioridade"]
+                      ),
+                      reverse=True
+                  )
+
+                  melhor = candidatos[0]
+
+                  equivalentes = [
+                      x for x in candidatos
+                      if all(
+                          x[k] == melhor[k]
+                          for k in (
+                              "inicioPeriodo",
+                              "fimPeriodo",
+                              "conceitoXBRL",
+                              "accession"
+                          )
+                      )
+                  ]
+
+                  if len({x["valor"] for x in equivalentes}) > 1:
+                      continue
+
+                  melhor.pop("prioridade")
+                  metricas.append(melhor)
+
+              return metricas
+
+          for simbolo, cik in empresas.items():
+              if bloqueado:
+                  falhas.append({
+                      "simbolo": simbolo,
+                      "erro": "ROTA SEC SUSPENSA"
+                  })
+                  continue
+
+              url = (
+                  "https://data.sec.gov/api/xbrl/companyfacts/"
+                  f"CIK{cik:010d}.json"
+              )
+
+              try:
+                  dados, assinatura = buscar(url)
+
+                  if int(dados.get("cik", 0)) != cik:
+                      raise ValueError("CIK DIVERGENTE")
+
+                  metricas = extrair(dados, cik)
+
+                  if not metricas:
+                      raise ValueError("SEM METRICAS VALIDAS")
+
+                  registros.append({
+                      "id": "SM03_" + simbolo,
+                      "simbolo": simbolo,
+                      "cik": str(cik).zfill(10),
+                      "empresaSEC": dados.get("entityName"),
+                      "fonte": url,
+                      "sha256Resposta": assinatura,
+                      "coletaBRT": horario(),
+                      "metricas": metricas,
+                      "guidance": None,
+                      "consensoReceita": None,
+                      "consensoEPS": None,
+                      "status": "PENDENTE AUDITORIA - NAO PUBLICAR",
+                      "gravacaoPermitida": False,
+                      "publicacaoPermitida": False
+                  })
+
+                  print(
+                      simbolo,
+                      "| HTTP 200 | METRICAS",
+                      len(metricas),
+                      flush=True
+                  )
+
+              except urllib.error.HTTPError as erro:
+                  falhas.append({
+                      "simbolo": simbolo,
+                      "erro": "HTTP " + str(erro.code)
+                  })
+
+                  print(simbolo, "| HTTP", erro.code)
+
+                  if erro.code in (403, 429):
+                      bloqueado = True
+
+              except Exception as erro:
+                  falhas.append({
+                      "simbolo": simbolo,
+                      "erro": str(erro)
+                  })
+
+                  print(simbolo, "| FALHA", str(erro))
+
+          assert len(registros) + len(falhas) == 20
+
+          assert len({
+              r["id"] for r in registros
+          }) == len(registros)
+
+          manifesto = {
+              "versao": "SM03_SEC_STAGE_V59E2",
+              "coletaBRT": horario(),
+              "universoEsperado": 20,
+              "empresasColetadas": len(registros),
+              "metricasTotais": sum(
+                  len(r["metricas"]) for r in registros
+              ),
+              "registros": registros,
+              "falhas": falhas,
+              "bloqueioSEC": bloqueado,
+              "auditoriaDocumental": "PENDENTE",
+              "producao": False,
+              "automacao": False,
+              "publicacao": False
+          }
+
+          pasta = Path("output")
+          pasta.mkdir(exist_ok=True)
+
+          bruto = json.dumps(
+              manifesto,
+              ensure_ascii=False,
+              indent=2,
+              allow_nan=False
+          ).encode("utf-8")
+
+          arquivo = pasta / "smcapital-sec-fundamentals.json"
+          arquivo.write_bytes(bruto)
+
+          assinatura = hashlib.sha256(bruto).hexdigest()
+
+          (pasta / "sha256.txt").write_text(
+              assinatura + "\n",
+              encoding="utf-8"
+          )
+
+          print("CONSOLIDACAO FINAL V5.9E.2")
+
+          print(json.dumps({
+              "empresasEsperadas": 20,
+              "empresasColetadas": len(registros),
+              "metricasExtraidas": manifesto["metricasTotais"],
+              "fundamentosAuditados": 0,
+              "falhas": falhas,
+              "sha256": assinatura,
+              "bloqueioSEC": bloqueado,
+              "publicacao": False
+          }))
+
+          PY
+
+      - name: Armazenar lote SEC
+        uses: actions/upload-artifact@v4
+        with:
+          name: smcapital-sec-fundamentals
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
