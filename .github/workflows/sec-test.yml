@@ -1,0 +1,118 @@
+
+name: SM CAPITAL - SEC Connectivity Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sec-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Teste de conectividade SEC
+        env:
+          SEC_CONTACT: ${{ secrets.SM_SEC_CONTACT }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.error
+          import hashlib
+          import time
+
+          contato = os.environ.get("SEC_CONTACT", "").strip()
+
+          if not contato or "@" not in contato:
+              raise SystemExit("CONTATO SEC NAO CONFIGURADO")
+
+          fontes = [
+              (
+                  "SEC_COMPANYFACTS_APPLE",
+                  "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json"
+              ),
+              (
+                  "SEC_SUBMISSIONS_PVH",
+                  "https://data.sec.gov/submissions/CIK0000078239.json"
+              )
+          ]
+
+          resultados = []
+
+          for nome, url in fontes:
+              try:
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent": "SM Capital Research " + contato,
+                          "Accept": "application/json"
+                      }
+                  )
+
+                  with urllib.request.urlopen(
+                      req, timeout=30
+                  ) as resposta:
+
+                      bruto = resposta.read()
+                      dados = json.loads(bruto)
+
+                      resultado = {
+                          "fonte": nome,
+                          "http": resposta.status,
+                          "bytes": len(bruto),
+                          "sha256": hashlib.sha256(bruto).hexdigest(),
+                          "cik": dados.get("cik"),
+                          "empresa": dados.get("entityName") or dados.get("name"),
+                          "status": "ACESSIVEL"
+                      }
+
+                  resultados.append(resultado)
+                  print(json.dumps(resultado))
+
+              except urllib.error.HTTPError as erro:
+                  resultado = {
+                      "fonte": nome,
+                      "http": erro.code,
+                      "status": "ACESSO RECUSADO"
+                  }
+
+                  resultados.append(resultado)
+                  print(json.dumps(resultado))
+
+                  if erro.code in (403, 429):
+                      print("CONSULTAS SUSPENSAS")
+                      break
+
+              except Exception as erro:
+                  resultados.append({
+                      "fonte": nome,
+                      "status": "FALHA",
+                      "tipo": type(erro).__name__
+                  })
+
+              time.sleep(1)
+
+          aprovados = sum(
+              r.get("http") == 200
+              for r in resultados
+          )
+
+          print("CONSOLIDACAO SEC BRIDGE")
+          print(json.dumps({
+              "versao": "5.9E.1",
+              "testes_previstos": len(fontes),
+              "testes_realizados": len(resultados),
+              "rotas_acessiveis": aprovados,
+              "resultados": resultados,
+              "producao": False,
+              "automacao": False,
+              "publicacao": False
+          }))
+
+          if aprovados != len(fontes):
+              raise SystemExit(1)
+          PY
