@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - name: Coletar fundamentos SEC
+      - name: Coleta SEC V5.9E.3
         env:
           SEC_CONTACT: ${{ secrets.SM_SEC_CONTACT }}
         run: |
@@ -29,7 +29,7 @@ jobs:
           import hashlib
           import urllib.request
           import urllib.error
-          from datetime import datetime, timezone, date
+          from datetime import datetime, date
           from zoneinfo import ZoneInfo
           from pathlib import Path
 
@@ -62,31 +62,29 @@ jobs:
           }
 
           conceitos = {
-              "RECEITA": (
-                  "USD", [
-                      "RevenueFromContractWithCustomerExcludingAssessedTax",
-                      "Revenues",
-                      "SalesRevenueNet"
-                  ]
-              ),
-              "LUCRO_LIQUIDO": (
-                  "USD", ["NetIncomeLoss"]
-              ),
-              "LUCRO_OPERACIONAL": (
-                  "USD", ["OperatingIncomeLoss"]
-              ),
-              "LUCRO_BRUTO": (
-                  "USD", ["GrossProfit"]
-              ),
-              "EPS_DILUIDO": (
-                  "USD/shares", ["EarningsPerShareDiluted"]
-              ),
-              "FLUXO_CAIXA_OPERACIONAL": (
-                  "USD", ["NetCashProvidedByUsedInOperatingActivities"]
-              ),
-              "CAPEX": (
-                  "USD", ["PaymentsToAcquirePropertyPlantAndEquipment"]
-              )
+              "RECEITA": ("USD", [
+                  "RevenueFromContractWithCustomerExcludingAssessedTax",
+                  "Revenues",
+                  "SalesRevenueNet"
+              ]),
+              "LUCRO_LIQUIDO": ("USD", [
+                  "NetIncomeLoss"
+              ]),
+              "LUCRO_OPERACIONAL": ("USD", [
+                  "OperatingIncomeLoss"
+              ]),
+              "LUCRO_BRUTO": ("USD", [
+                  "GrossProfit"
+              ]),
+              "EPS_DILUIDO": ("USD/shares", [
+                  "EarningsPerShareDiluted"
+              ]),
+              "FLUXO_CAIXA_OPERACIONAL": ("USD", [
+                  "NetCashProvidedByUsedInOperatingActivities"
+              ]),
+              "CAPEX": ("USD", [
+                  "PaymentsToAcquirePropertyPlantAndEquipment"
+              ])
           }
 
           registros = []
@@ -136,9 +134,68 @@ jobs:
 
                   time.sleep(2 ** tentativa)
 
-          def extrair(dados, cik):
+          def identificar(ticker, cik, dados):
+              if int(dados.get("cik", 0)) != cik:
+                  raise ValueError("CIK DIVERGENTE")
+
+              tickers = dados.get("tickers", [])
+
+              if ticker not in tickers:
+                  raise ValueError("TICKER NAO CONFIRMADO")
+
+              nome = dados.get("name", "")
+
+              if ticker == "BAC":
+                  if "BANK OF AMERICA" not in nome.upper():
+                      raise ValueError("EMISSOR BAC INCORRETO")
+
+                  if "FINANCE LLC" in nome.upper():
+                      raise ValueError("SUBSIDIARIA BAC")
+
+              return nome
+
+          def ultimo_filing(dados):
+              recentes = dados["filings"]["recent"]
+              candidatos = []
+
+              for i, form in enumerate(recentes["form"]):
+                  if form not in ("10-Q", "10-K"):
+                      continue
+
+                  periodo = recentes["reportDate"][i]
+                  filed = recentes["filingDate"][i]
+
+                  try:
+                      p = date.fromisoformat(periodo)
+                      f = date.fromisoformat(filed)
+
+                      if not p <= f <= date.today():
+                          continue
+                  except ValueError:
+                      continue
+
+                  candidatos.append({
+                      "periodo": periodo,
+                      "filed": filed,
+                      "form": form,
+                      "accession": recentes["accessionNumber"][i],
+                      "documento": recentes["primaryDocument"][i]
+                  })
+
+              if not candidatos:
+                  raise ValueError("FILING NAO LOCALIZADO")
+
+              return max(
+                  candidatos,
+                  key=lambda x: (x["periodo"], x["filed"])
+              )
+
+          def extrair(dados, filing, cik):
               fatos = dados.get("facts", {}).get("us-gaap", {})
               metricas = []
+              ausentes = []
+
+              periodo = filing["periodo"]
 
               for nome, (unidade, tags) in conceitos.items():
                   candidatos = []
@@ -147,31 +204,32 @@ jobs:
                       conceito = fatos.get(tag, {})
 
                       for r in conceito.get("units", {}).get(unidade, []):
-                          if r.get("form") not in ("10-Q", "10-K"):
-                              continue
-
                           try:
+                              if r.get("end") != periodo:
+                                  continue
+
+                              if r.get("accn") != filing["accession"]:
+                                  continue
+
+                              if r.get("form") != filing["form"]:
+                                  continue
+
+                              if r.get("filed") != filing["filed"]:
+                                  continue
+
                               inicio = date.fromisoformat(r["start"])
                               fim = date.fromisoformat(r["end"])
-                              filing = date.fromisoformat(r["filed"])
-                              valor = r["val"]
                               dias = (fim - inicio).days + 1
 
                               if not 75 <= dias <= 105:
                                   continue
 
-                              if not inicio <= fim <= filing <= date.today():
-                                  continue
+                              valor = r["val"]
 
-                              if not isinstance(valor, (int, float)):
+                              if type(valor) not in (int, float):
                                   continue
 
                               if not math.isfinite(valor):
-                                  continue
-
-                              accession = r["accn"]
-
-                              if not accession.replace("-", "").isdigit():
                                   continue
 
                               candidatos.append({
@@ -183,14 +241,10 @@ jobs:
                                   "inicioPeriodo": str(inicio),
                                   "fimPeriodo": str(fim),
                                   "diasPeriodo": dias,
-                                  "formulario": r["form"],
-                                  "dataFiling": str(filing),
-                                  "accession": accession,
-                                  "frame": r.get("frame"),
-                                  "fonteFiling":
-                                      "https://www.sec.gov/Archives/edgar/data/"
-                                      + str(cik) + "/"
-                                      + accession.replace("-", "") + "/",
+                                  "formulario": filing["form"],
+                                  "dataFiling": filing["filed"],
+                                  "accession": filing["accession"],
+                                  "natureza": "TRIMESTRAL REPORTADO",
                                   "status": "PENDENTE AUDITORIA"
                               })
 
@@ -198,73 +252,203 @@ jobs:
                               continue
 
                   if not candidatos:
+                      ausentes.append({
+                          "metrica": nome,
+                          "motivo": "SEM DADO TRIMESTRAL NO FILING"
+                      })
                       continue
 
-                  candidatos.sort(
-                      key=lambda x: (
-                          x["fimPeriodo"],
-                          x["dataFiling"],
-                          -x["prioridade"]
-                      ),
-                      reverse=True
+                  prioridade = min(
+                      x["prioridade"] for x in candidatos
                   )
 
-                  melhor = candidatos[0]
-
-                  equivalentes = [
+                  melhores = [
                       x for x in candidatos
-                      if all(
-                          x[k] == melhor[k]
-                          for k in (
-                              "inicioPeriodo",
-                              "fimPeriodo",
-                              "conceitoXBRL",
-                              "accession"
-                          )
-                      )
+                      if x["prioridade"] == prioridade
                   ]
 
-                  if len({x["valor"] for x in equivalentes}) > 1:
+                  identidades = {
+                      (x["inicioPeriodo"], x["valor"])
+                      for x in melhores
+                  }
+
+                  if len(identidades) != 1:
+                      ausentes.append({
+                          "metrica": nome,
+                          "motivo": "CONFLITO XBRL"
+                      })
                       continue
 
+                  melhor = melhores[0]
                   melhor.pop("prioridade")
+
                   metricas.append(melhor)
 
-              return metricas
+              return metricas, ausentes
 
-          for simbolo, cik in empresas.items():
+          def derivados(metricas):
+              m = {
+                  x["metrica"]: x
+                  for x in metricas
+              }
+
+              saida = []
+
+              def comparavel(a, b):
+                  return all(
+                      a[k] == b[k]
+                      for k in (
+                          "inicioPeriodo",
+                          "fimPeriodo",
+                          "accession",
+                          "unidade"
+                      )
+                  )
+
+              receita = m.get("RECEITA")
+
+              for origem, nome in [
+                  ("LUCRO_OPERACIONAL", "MARGEM_OPERACIONAL"),
+                  ("LUCRO_BRUTO", "MARGEM_BRUTA")
+              ]:
+                  numerador = m.get(origem)
+
+                  if (
+                      receita and numerador
+                      and receita["valor"] > 0
+                      and comparavel(receita, numerador)
+                  ):
+                      saida.append({
+                          "metrica": nome,
+                          "valor": 100 * numerador["valor"] / receita["valor"],
+                          "unidade": "%",
+                          "inicioPeriodo": receita["inicioPeriodo"],
+                          "fimPeriodo": receita["fimPeriodo"],
+                          "accession": receita["accession"],
+                          "natureza": "DERIVADO",
+                          "componentes": [origem, "RECEITA"],
+                          "status": "PENDENTE AUDITORIA"
+                      })
+
+              fco = m.get("FLUXO_CAIXA_OPERACIONAL")
+              capex = m.get("CAPEX")
+
+              if fco and capex and comparavel(fco, capex):
+                  if capex["valor"] >= 0:
+                      saida.append({
+                          "metrica": "FLUXO_CAIXA_LIVRE",
+                          "valor": fco["valor"] - capex["valor"],
+                          "unidade": "USD",
+                          "inicioPeriodo": fco["inicioPeriodo"],
+                          "fimPeriodo": fco["fimPeriodo"],
+                          "accession": fco["accession"],
+                          "natureza": "DERIVADO",
+                          "componentes": [
+                              "FLUXO_CAIXA_OPERACIONAL",
+                              "CAPEX"
+                          ],
+                          "status": "PENDENTE AUDITORIA"
+                      })
+
+              return saida
+
+          # Corrigir o CIK de BAC pelo cadastro oficial.
+          try:
+              cadastro, hash_cadastro = buscar(
+                  "https://www.sec.gov/files/company_tickers.json"
+              )
+
+              for ticker in empresas:
+                  matches = [
+                      r for r in cadastro.values()
+                      if r.get("ticker") == ticker
+                  ]
+
+                  if len(matches) != 1:
+                      raise ValueError(
+                          "CADASTRO AMBIGUO " + ticker
+                      )
+
+                  empresas[ticker] = int(matches[0]["cik_str"])
+
+          except urllib.error.HTTPError as erro:
+              print("CADASTRO SEC | HTTP", erro.code)
+              raise SystemExit("CADASTRO SEC INDISPONIVEL")
+
+          print("CADASTRO SEC | 20 IDENTIDADES CANDIDATAS")
+
+          for ticker, cik in empresas.items():
               if bloqueado:
                   falhas.append({
-                      "simbolo": simbolo,
+                      "simbolo": ticker,
                       "erro": "ROTA SEC SUSPENSA"
                   })
                   continue
 
-              url = (
+              sub_url = (
+                  "https://data.sec.gov/submissions/"
+                  f"CIK{cik:010d}.json"
+              )
+
+              facts_url = (
                   "https://data.sec.gov/api/xbrl/companyfacts/"
                   f"CIK{cik:010d}.json"
               )
 
               try:
-                  dados, assinatura = buscar(url)
+                  sub, hash_sub = buscar(sub_url)
 
-                  if int(dados.get("cik", 0)) != cik:
-                      raise ValueError("CIK DIVERGENTE")
+                  nome = identificar(ticker, cik, sub)
+                  filing = ultimo_filing(sub)
 
-                  metricas = extrair(dados, cik)
+                  facts, hash_facts = buscar(facts_url)
+
+                  if int(facts.get("cik", 0)) != cik:
+                      raise ValueError("CIK FACTS DIVERGENTE")
+
+                  metricas, ausentes = extrair(
+                      facts, filing, cik
+                  )
 
                   if not metricas:
-                      raise ValueError("SEM METRICAS VALIDAS")
+                      raise ValueError(
+                          "SEM METRICAS NO PERIODO"
+                      )
+
+                  assert all(
+                      m["fimPeriodo"] == filing["periodo"]
+                      for m in metricas
+                  )
+
+                  fonte_filing = (
+                      "https://www.sec.gov/Archives/edgar/data/"
+                      + str(cik) + "/"
+                      + filing["accession"].replace("-", "")
+                      + "/" + filing["documento"]
+                  )
+
+                  for m in metricas:
+                      m["fonteFiling"] = fonte_filing
+
+                  calculados = derivados(metricas)
 
                   registros.append({
-                      "id": "SM03_" + simbolo,
-                      "simbolo": simbolo,
+                      "id": "SM03_" + ticker,
+                      "simbolo": ticker,
                       "cik": str(cik).zfill(10),
-                      "empresaSEC": dados.get("entityName"),
-                      "fonte": url,
-                      "sha256Resposta": assinatura,
+                      "empresaSEC": nome,
+                      "identidadeTickerConfirmada": True,
+                      "periodoReferencia": filing["periodo"],
+                      "filing": filing,
+                      "fonteFiling": fonte_filing,
+                      "fonteSubmissions": sub_url,
+                      "fonte": facts_url,
+                      "sha256Submissions": hash_sub,
+                      "sha256Resposta": hash_facts,
                       "coletaBRT": horario(),
                       "metricas": metricas,
+                      "derivados": calculados,
+                      "ausentes": ausentes,
                       "guidance": None,
                       "consensoReceita": None,
                       "consensoEPS": None,
@@ -274,30 +458,32 @@ jobs:
                   })
 
                   print(
-                      simbolo,
-                      "| HTTP 200 | METRICAS",
-                      len(metricas),
+                      ticker, "|", nome,
+                      "|", filing["periodo"],
+                      "| METRICAS", len(metricas),
+                      "| DERIVADOS", len(calculados),
+                      "| AUSENTES", len(ausentes),
                       flush=True
                   )
 
               except urllib.error.HTTPError as erro:
                   falhas.append({
-                      "simbolo": simbolo,
+                      "simbolo": ticker,
                       "erro": "HTTP " + str(erro.code)
                   })
 
-                  print(simbolo, "| HTTP", erro.code)
+                  print(ticker, "| HTTP", erro.code)
 
                   if erro.code in (403, 429):
                       bloqueado = True
 
               except Exception as erro:
                   falhas.append({
-                      "simbolo": simbolo,
+                      "simbolo": ticker,
                       "erro": str(erro)
                   })
 
-                  print(simbolo, "| FALHA", str(erro))
+                  print(ticker, "| FALHA", str(erro))
 
           assert len(registros) + len(falhas) == 20
 
@@ -305,14 +491,27 @@ jobs:
               r["id"] for r in registros
           }) == len(registros)
 
+          total_metricas = sum(
+              len(r["metricas"]) for r in registros
+          )
+
+          total_derivados = sum(
+              len(r["derivados"]) for r in registros
+          )
+
+          total_ausentes = sum(
+              len(r["ausentes"]) for r in registros
+          )
+
           manifesto = {
-              "versao": "SM03_SEC_STAGE_V59E2",
+              "versao": "SM03_SEC_STAGE_V59E3",
               "coletaBRT": horario(),
               "universoEsperado": 20,
               "empresasColetadas": len(registros),
-              "metricasTotais": sum(
-                  len(r["metricas"]) for r in registros
-              ),
+              "metricasTotais": total_metricas,
+              "derivadosTotais": total_derivados,
+              "metricasAusentes": total_ausentes,
+              "sha256CadastroSEC": hash_cadastro,
               "registros": registros,
               "falhas": falhas,
               "bloqueioSEC": bloqueado,
@@ -332,22 +531,23 @@ jobs:
               allow_nan=False
           ).encode("utf-8")
 
-          arquivo = pasta / "smcapital-sec-fundamentals.json"
-          arquivo.write_bytes(bruto)
-
           assinatura = hashlib.sha256(bruto).hexdigest()
+
+          (pasta / "smcapital-sec-fundamentals.json").write_bytes(bruto)
 
           (pasta / "sha256.txt").write_text(
               assinatura + "\n",
               encoding="utf-8"
           )
 
-          print("CONSOLIDACAO FINAL V5.9E.2")
+          print("CONSOLIDACAO FINAL V5.9E.3")
 
           print(json.dumps({
               "empresasEsperadas": 20,
               "empresasColetadas": len(registros),
-              "metricasExtraidas": manifesto["metricasTotais"],
+              "metricasExtraidas": total_metricas,
+              "derivados": total_derivados,
+              "metricasAusentes": total_ausentes,
               "fundamentosAuditados": 0,
               "falhas": falhas,
               "sha256": assinatura,
@@ -360,7 +560,7 @@ jobs:
       - name: Armazenar lote SEC
         uses: actions/upload-artifact@v4
         with:
-          name: smcapital-sec-fundamentals
+          name: smcapital-sec-fundamentals-v59e3
           path: output/
           retention-days: 7
           if-no-files-found: error
